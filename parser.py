@@ -4,7 +4,11 @@ from datetime import datetime
 import requests
 import openpyxl
 
-EXCEL_URL = (
+SHARE_URL = (
+    "https://rosnou-my.sharepoint.com/:f:/g/personal/atanasovgv_stud_rosnou_ru/"
+    "EsEHNLd9Y6dGkjLagsRHNSoBk30PHcTblgpg2tr7qwROgw?e=35YrTU"
+)
+DOWNLOAD_URL = (
     "https://rosnou-my.sharepoint.com/personal/atanasovgv_stud_rosnou_ru/"
     "_layouts/15/download.aspx?UniqueId=98EB85A4-059F-477C-8092-C0933D51B6C7"
 )
@@ -19,10 +23,15 @@ DAYS = ["ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕР�
 
 
 def download_excel():
-    r = requests.get(EXCEL_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    session = requests.Session()
+    # 1. Получаем гостевую куку SharePoint из публичной папки
+    session.get(SHARE_URL, headers=headers, timeout=30, allow_redirects=True)
+    # 2. Качаем сам файл с этой кукой
+    r = session.get(DOWNLOAD_URL, headers=headers, timeout=30, allow_redirects=True)
     r.raise_for_status()
     if b"PK" not in r.content[:4]:
-        raise RuntimeError("SharePoint вернул HTML вместо .xlsx")
+        raise RuntimeError(f"SharePoint вернул не .xlsx (status={r.status_code})")
     with open(LOCAL_FILE, "wb") as f:
         f.write(r.content)
 
@@ -38,11 +47,17 @@ def get_merged_value(ws, r, c):
     return ""
 
 
+def start_minutes(time_str):
+    m = re.search(r"(\d{1,2})[.:](\d{2})", time_str or "")
+    if m:
+        return int(m.group(1)) * 60 + int(m.group(2))
+    return 9999
+
+
 def parse_excel():
     wb = openpyxl.load_workbook(LOCAL_FILE, data_only=True)
     ws = wb.active
 
-    # 1. Находим строку с месяцами и строим карту колонка -> месяц
     month_row = None
     col_month = {}
     for r in range(1, 20):
@@ -55,17 +70,25 @@ def parse_excel():
         if month_row:
             break
 
-    # 2. Идём по строкам: ловим дни недели, предметы и события в сетке
+    last_m = 9
+    for c in range(3, ws.max_column + 1):
+        if c in col_month:
+            last_m = col_month[c]
+        else:
+            col_month[c] = last_m
+
     current_day = ""
     col_dates = {}
-    events = []
+    blocks = []
+    cur_block = None
 
     for r in range((month_row or 1) + 1, ws.max_row + 1):
-        col_b = get_merged_value(ws, r, 2).upper()
+        col_a = str(ws.cell(r, 1).value or "").strip()
+        col_b = str(ws.cell(r, 2).value or "").strip()
+        col_b_up = col_b.upper()
 
-        # Строка с днём недели и числами месяца
-        if any(d == col_b for d in DAYS):
-            current_day = col_b.capitalize()
+        if col_b_up in DAYS:
+            current_day = col_b_up.capitalize()
             col_dates = {}
             for c in range(3, ws.max_column + 1):
                 raw_d = ws.cell(r, c).value
@@ -76,59 +99,87 @@ def parse_excel():
                         m_num = 8
                     year = 2026 if m_num >= 8 else 2027
                     col_dates[c] = f"{day_num:02d}.{m_num:02d}.{year}"
+            cur_block = None
             continue
 
         if not current_day or not col_dates:
             continue
 
-        time_val = get_merged_value(ws, r, 1).replace("\n", " ")
-        subj_val = get_merged_value(ws, r, 2).replace("\n", " ")
-        if not subj_val:
-            continue
-
-        for c, date_str in col_dates.items():
-            cell_raw = ws.cell(r, c).value
-            if cell_raw is None or not str(cell_raw).strip():
+        if col_a and re.search(r"\d", col_a) and col_b:
+            cur_block = {
+                "day": current_day,
+                "dates": dict(col_dates),
+                "time": col_a.replace("\n", " "),
+                "subject": col_b.replace("\n", " "),
+                "teacher": "",
+                "location": "",
+                "rows": [r],
+            }
+            blocks.append(cur_block)
+        elif cur_block is not None:
+            if col_a.lower() == "поток":
                 continue
-            text = " ".join(str(cell_raw).split())
-            low = text.lower()
+            if col_b:
+                low_b = col_b.lower()
+                is_teacher = any(t in low_b for t in ["доц.", "проф.", "преп.", "ст.преп", "асс."])
+                is_loc = (not is_teacher) and any(k in low_b for k in ["авиамоторная", "радио", "ул.", "д.", "корп", "ауд"])
+                if is_loc:
+                    cur_block["location"] = col_b.replace("\n", " ")
+                elif not cur_block["teacher"]:
+                    cur_block["teacher"] = col_b.replace("\n", " ")
+            cur_block["rows"].append(r)
 
-            # Определяем группу (417-1, 417-2 или обе)
-            if re.search(r"(?:с|пз|зач|экз)\s*1\b", low):
-                group = "417-1"
-            elif re.search(r"(?:с|пз|зач|экз)\s*2\b", low):
-                group = "417-2"
-            else:
-                group = "all"
+    events = []
+    for blk in blocks:
+        for r in blk["rows"]:
+            col_b_low = str(ws.cell(r, 2).value or "").strip().lower()
+            is_loc_row = any(k in col_b_low for k in ["авиамоторная", "радио", "ул.", "д."])
+            for c, date_str in blk["dates"].items():
+                cell_raw = ws.cell(r, c).value
+                if cell_raw is None or not str(cell_raw).strip():
+                    continue
+                text = " ".join(str(cell_raw).split())
+                low = text.lower()
+                if is_loc_row and re.fullmatch(r"\d+\s*ч\.?", low):
+                    continue
 
-            is_zachet = any(k in low for k in ["зач", "экз", "диф"])
-            events.append({
-                "date": date_str,
-                "weekday": current_day,
-                "time": time_val,
-                "subject": subj_val,
-                "type": text,
-                "group": group,
-                "is_zachet": is_zachet,
-            })
+                if re.search(r"(?:с|c|пз|зач|экз|лр)\s*1\b", low):
+                    group = "417-1"
+                elif re.search(r"(?:с|c|пз|зач|экз|лр)\s*2\b", low):
+                    group = "417-2"
+                else:
+                    group = "all"
 
-    # Сортируем по дате
-    def sort_key(ev):
-        return datetime.strptime(ev["date"], "%d.%m.%Y")
+                is_zachet = any(k in low for k in ["зач", "экз", "диф"])
+                subj_full = blk["subject"]
+                if blk["teacher"]:
+                    subj_full += f" ({blk['teacher']})"
+                if blk["location"]:
+                    subj_full += f" • {blk['location']}"
 
-    events.sort(key=sort_key)
+                cell_time_match = re.search(r"(\d{1,2}\.\d{2})", text)
+                sort_t = cell_time_match.group(1) if cell_time_match else blk["time"]
+
+                events.append({
+                    "date": date_str,
+                    "weekday": blk["day"],
+                    "time": blk["time"],
+                    "subject": subj_full,
+                    "type": text,
+                    "group": group,
+                    "is_zachet": is_zachet,
+                    "_sort_min": start_minutes(sort_t),
+                })
+
+    events.sort(key=lambda ev: (datetime.strptime(ev["date"], "%d.%m.%Y"), ev["_sort_min"]))
+    for ev in events:
+        ev.pop("_sort_min", None)
+
     zachety = [e for e in events if e["is_zachet"]]
-
     result = {
         "updated_at": datetime.now().strftime("%d.%m.%Y %H:%M"),
         "zachety": zachety,
         "events": events,
     }
     with open(JSON_FILE, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
-    print(f"Готово! Всего пар: {len(events)}, зачётов: {len(zachety)}")
-
-
-if __name__ == "__main__":
-    download_excel()
-    parse_excel()
+        json.dump(result, f,
