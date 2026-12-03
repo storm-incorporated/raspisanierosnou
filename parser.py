@@ -1,8 +1,9 @@
 import json
+import os
 import re
 from datetime import datetime
-import requests
 import openpyxl
+from playwright.sync_api import sync_playwright
 
 SHARE_URL = (
     "https://rosnou-my.sharepoint.com/:f:/g/personal/atanasovgv_stud_rosnou_ru/"
@@ -13,6 +14,7 @@ DOWNLOAD_URL = (
     "_layouts/15/download.aspx?UniqueId=98EB85A4-059F-477C-8092-C0933D51B6C7"
 )
 LOCAL_FILE = "schedule.xlsx"
+FALLBACK_FILE = "417-1,417-2.xlsx"
 JSON_FILE = "schedule.json"
 
 MONTHS = {
@@ -23,17 +25,28 @@ DAYS = ["ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕР�
 
 
 def download_excel():
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    session = requests.Session()
-    # 1. Получаем гостевую куку SharePoint из публичной папки
-    session.get(SHARE_URL, headers=headers, timeout=30, allow_redirects=True)
-    # 2. Качаем сам файл с этой кукой
-    r = session.get(DOWNLOAD_URL, headers=headers, timeout=30, allow_redirects=True)
-    r.raise_for_status()
-    if b"PK" not in r.content[:4]:
-        raise RuntimeError(f"SharePoint вернул не .xlsx (status={r.status_code})")
-    with open(LOCAL_FILE, "wb") as f:
-        f.write(r.content)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context()
+            page = context.new_page()
+            page.goto(SHARE_URL, wait_until="networkidle", timeout=60000)
+            page.wait_for_timeout(3000)
+            resp = context.request.get(DOWNLOAD_URL, timeout=60000)
+            data = resp.body()
+            browser.close()
+
+        if data[:2] == b"PK":
+            with open(LOCAL_FILE, "wb") as f:
+                f.write(data)
+            return LOCAL_FILE
+    except Exception as e:
+        print("Автоскачивание не прошло:", e)
+
+    if os.path.exists(FALLBACK_FILE):
+        print("Использую локальный файл:", FALLBACK_FILE)
+        return FALLBACK_FILE
+    raise RuntimeError("Не удалось ни скачать .xlsx, ни найти локальный файл")
 
 
 def get_merged_value(ws, r, c):
@@ -54,8 +67,8 @@ def start_minutes(time_str):
     return 9999
 
 
-def parse_excel():
-    wb = openpyxl.load_workbook(LOCAL_FILE, data_only=True)
+def parse_excel(excel_path):
+    wb = openpyxl.load_workbook(excel_path, data_only=True)
     ws = wb.active
 
     month_row = None
@@ -182,4 +195,10 @@ def parse_excel():
         "events": events,
     }
     with open(JSON_FILE, "w", encoding="utf-8") as f:
-        json.dump(result, f,
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    print(f"Готово! Пар: {len(events)}, зачётов: {len(zachety)}")
+
+
+if __name__ == "__main__":
+    path = download_excel()
+    parse_excel(path)
