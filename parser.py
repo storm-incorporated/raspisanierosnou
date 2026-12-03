@@ -17,6 +17,9 @@ LOCAL_FILE = "schedule.xlsx"
 FALLBACK_FILE = "417-1,417-2.xlsx"
 JSON_FILE = "schedule.json"
 
+GREEN_LOCATION = "Авиамоторная, д.55, к.31"
+WHITE_LOCATION = "ул. Радио"
+
 MONTHS = {
     "СЕНТЯБР": 9, "ОКТЯБР": 10, "НОЯБР": 11, "ДЕКАБР": 12,
     "ЯНВАР": 1, "ФЕВРАЛ": 2, "МАРТ": 3, "АПРЕЛ": 4, "МАЙ": 5, "ИЮН": 6
@@ -67,11 +70,35 @@ def start_minutes(time_str):
     return 9999
 
 
+def is_green_cell(cell):
+    fill = getattr(cell, "fill", None)
+    if not fill or fill.fill_type != "solid":
+        return False
+    fg = fill.fgColor
+    if not fg:
+        return False
+
+    if fg.type == "rgb" and fg.rgb:
+        rgb = fg.rgb.upper()
+        if len(rgb) == 8:
+            rgb = rgb[2:]
+        if rgb in ("FFFFFF", "000000", ""):
+            return False
+        r_ch = int(rgb[0:2], 16)
+        g_ch = int(rgb[2:4], 16)
+        b_ch = int(rgb[4:6], 16)
+        return g_ch > r_ch + 20 and g_ch > b_ch + 15
+
+    if fg.type == "theme":
+        return fg.theme in (5, 6)
+
+    return False
+
+
 def parse_excel(excel_path):
     wb = openpyxl.load_workbook(excel_path, data_only=True)
     ws = wb.active
 
-    # Находим строку с месяцами и стартовый месяц семестра
     month_row = None
     first_header_month = 9
     for r in range(1, 20):
@@ -86,7 +113,6 @@ def parse_excel(excel_path):
             first_header_month = found[0][1]
             break
 
-    # Находим учебный год из шапки (например "2026-2027")
     start_year = 2026
     for r in range(1, 12):
         for c in range(1, 6):
@@ -120,11 +146,9 @@ def parse_excel(excel_path):
                     day_num = int(str(raw_d).strip())
                     if not first_col_seen:
                         first_col_seen = True
-                        # Если неделя 1 начинается в конце предыдущего месяца (напр. 31 августа при заголовке СЕНТЯБРЬ)
                         if day_num > 25 and cur_m == 9:
                             cur_m = 8
                     else:
-                        # Переход через границу месяца (например 30 -> 1, 28 -> 4, 31 -> 1)
                         if prev_day is not None and day_num < prev_day:
                             cur_m += 1
                             if cur_m > 12:
@@ -168,7 +192,8 @@ def parse_excel(excel_path):
             col_b_low = str(ws.cell(r, 2).value or "").strip().lower()
             is_loc_row = any(k in col_b_low for k in ["авиамоторная", "радио", "ул.", "д."])
             for c, date_str in blk["dates"].items():
-                cell_raw = ws.cell(r, c).value
+                cell_obj = ws.cell(r, c)
+                cell_raw = cell_obj.value
                 if cell_raw is None or not str(cell_raw).strip():
                     continue
                 text = " ".join(str(cell_raw).split())
@@ -184,11 +209,14 @@ def parse_excel(excel_path):
                     group = "all"
 
                 is_zachet = any(k in low for k in ["зач", "экз", "диф"])
+                base_loc = blk["location"] if blk["location"] else GREEN_LOCATION
+                cell_loc = base_loc if is_green_cell(cell_obj) else WHITE_LOCATION
+
                 subj_full = blk["subject"]
                 if blk["teacher"]:
                     subj_full += f" ({blk['teacher']})"
-                if blk["location"]:
-                    subj_full += f" • {blk['location']}"
+                if cell_loc:
+                    subj_full += f" • {cell_loc}"
 
                 cell_time_match = re.search(r"(\d{1,2}\.\d{2})", text)
                 sort_t = cell_time_match.group(1) if cell_time_match else blk["time"]
