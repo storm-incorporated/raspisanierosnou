@@ -71,24 +71,30 @@ def parse_excel(excel_path):
     wb = openpyxl.load_workbook(excel_path, data_only=True)
     ws = wb.active
 
+    # Находим строку с месяцами и стартовый месяц семестра
     month_row = None
-    col_month = {}
+    first_header_month = 9
     for r in range(1, 20):
+        found = []
         for c in range(3, ws.max_column + 1):
             val = get_merged_value(ws, r, c).upper()
             for m_key, m_num in MONTHS.items():
                 if m_key in val:
-                    month_row = r
-                    col_month[c] = m_num
-        if month_row:
+                    found.append((c, m_num))
+        if found:
+            month_row = r
+            first_header_month = found[0][1]
             break
 
-    last_m = 9
-    for c in range(3, ws.max_column + 1):
-        if c in col_month:
-            last_m = col_month[c]
-        else:
-            col_month[c] = last_m
+    # Находим учебный год из шапки (например "2026-2027")
+    start_year = 2026
+    for r in range(1, 12):
+        for c in range(1, 6):
+            val = str(ws.cell(r, c).value or "")
+            ym = re.search(r"(20\d{2})\s*[-/]\s*(20\d{2})", val)
+            if ym:
+                start_year = int(ym.group(1)) if first_header_month >= 8 else int(ym.group(2))
+                break
 
     current_day = ""
     col_dates = {}
@@ -103,15 +109,29 @@ def parse_excel(excel_path):
         if col_b_up in DAYS:
             current_day = col_b_up.capitalize()
             col_dates = {}
+            cur_m = first_header_month
+            cur_y = start_year
+            prev_day = None
+            first_col_seen = False
+
             for c in range(3, ws.max_column + 1):
                 raw_d = ws.cell(r, c).value
                 if raw_d is not None and str(raw_d).strip().isdigit():
                     day_num = int(str(raw_d).strip())
-                    m_num = col_month.get(c, 9)
-                    if m_num == 9 and day_num > 25 and c <= 4:
-                        m_num = 8
-                    year = 2026 if m_num >= 8 else 2027
-                    col_dates[c] = f"{day_num:02d}.{m_num:02d}.{year}"
+                    if not first_col_seen:
+                        first_col_seen = True
+                        # Если неделя 1 начинается в конце предыдущего месяца (напр. 31 августа при заголовке СЕНТЯБРЬ)
+                        if day_num > 25 and cur_m == 9:
+                            cur_m = 8
+                    else:
+                        # Переход через границу месяца (например 30 -> 1, 28 -> 4, 31 -> 1)
+                        if prev_day is not None and day_num < prev_day:
+                            cur_m += 1
+                            if cur_m > 12:
+                                cur_m = 1
+                                cur_y += 1
+                    prev_day = day_num
+                    col_dates[c] = f"{day_num:02d}.{cur_m:02d}.{cur_y}"
             cur_block = None
             continue
 
